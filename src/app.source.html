@@ -3055,7 +3055,7 @@ function riskTarihDuzenle(kayitNo, isletmeAdi) {
     if (kayitNo && typeof firebase !== 'undefined') {
       try {
         firebase.firestore().collection('ggbs_kayitlar').doc(String(kayitNo))
-          .set({ kayitNo: kayitNo, riskeDayaliDenetimTarihi: yeniTarih }, { merge: true })
+          .set({ kayitNo: kayitNo, riskeDayaliDenetimTarihi: yeniTarih, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true })
           .catch(function(e) { console.warn('Firebase risk tarihi hatası:', e); });
       } catch(e) { console.warn(e); }
     }
@@ -7380,11 +7380,12 @@ function excelYukle(file) {
       try { if (typeof isletmelerCacheKaydet === 'function') isletmelerCacheKaydet(birlesikIsletmeler); } catch(e){ console.warn('Excel sonrası cache kaydı:', e); }
       // Ana işletme listesi artık Firestore isletmeler_master koleksiyonuna yazılır.
       // Boş/yanlış Excel zaten yukarıda durdurulduğu için mevcut ana liste ezilmez.
-      isletmelerMasterFirestoreYukle(birlesikIsletmeler, durumEl).then(function(){
+      var masterAktarim = isletmelerMasterFirestoreYukle(birlesikIsletmeler, durumEl).then(function(ok){
         listeBilgiGuncelle();
         ozetGuncelle();
         ikaz_sayisiGuncelle();
         try { _ekipSayiCache = null; if (typeof basliklarGoster === 'function' && document.getElementById('basliklar-root')) basliklarGoster(); } catch(e){}
+        return ok;
       });
 
       // Yeni gelen işletmeleri (HTML'de olmayan) localStorage'a kaydet - sayfa yenilenince kaybolmasın
@@ -7510,8 +7511,14 @@ function excelYukle(file) {
         }
       } catch(e) { console.warn('Excel aktivite log hatası:', e); }
 
-      durumEl.innerHTML = '<div class="ikaz ikaz-yesil"><span class="ikaz-ikon">✅</span><span><strong>' +
-        parcalar.join(' • ') + '</strong><br><small>' + new Date().toLocaleString('tr-TR') + '</small></span></div>';
+      var aktarimSonuc = document.createElement('div');
+      aktarimSonuc.className = 'ikaz ikaz-turuncu';
+      aktarimSonuc.textContent = 'Excel okundu; Firebase kaydı bekleniyor…';
+      durumEl.appendChild(aktarimSonuc);
+      masterAktarim.then(function(ok) {
+        aktarimSonuc.className = 'ikaz ' + (ok ? 'ikaz-yesil' : 'ikaz-kirmizi');
+        aktarimSonuc.textContent = ok ? '✅ Firebase kaydı tamamlandı: ' + parcalar.join(' • ') : '❌ Firebase kaydı tamamlanmadı. Excel dosyasını saklayın ve yeniden yükleyin.';
+      });
 
       // Sorumluluğa giren yeni işletmeleri bildir (kategori bilgisiyle)
       var yeniSorumlu = birlesikIsletmeler.filter(function(i) {
@@ -7895,16 +7902,20 @@ function ggbsRiskTarihleriniYukle() {
   // Firebase'e manuel kaydedilmiş risk tarihlerini çekip bellekteki veriyi güncelle
   if (!mevcutKullanici || typeof firebase === 'undefined') return Promise.resolve();
   try {
-    var p1 = firebase.firestore().collection('ggbs_kayitlar').get().then(function(snapshot) {
+    function manuelRiskleriYukle() { return firebase.firestore().collection('ggbs_kayitlar').get().then(function(snapshot) {
       if (snapshot.empty) return;
       snapshot.forEach(function(doc) {
         var d = doc.data();
-        if (!d.kayitNo || !d.riskeDayaliDenetimTarihi) return;
+        if (!d.kayitNo || typeof d.riskeDayaliDenetimTarihi !== 'string') return;
+        var excelMs = Date.parse(localStorage.getItem('isletmeler_master_version') || '') || 0;
+        var manualMs = d.updatedAt && typeof d.updatedAt.toMillis === 'function' ? d.updatedAt.toMillis() : 0;
+        // Tarihsiz eski manuel kayıtlar son Excel sürümünü ezemez.
+        if (excelMs && manualMs <= excelMs) return;
         riskTarihGuncelle(d.kayitNo, d.riskeDayaliDenetimTarihi);
         orijinalRiskTarihleri[d.kayitNo] = d.riskeDayaliDenetimTarihi;
       });
       localStorage.setItem('orijinalRiskTarihleri', JSON.stringify(orijinalRiskTarihleri));
-    }).catch(function(e) { console.warn('ggbs_kayitlar yükleme hatası:', e); });
+    }).catch(function(e) { console.warn('ggbs_kayitlar yükleme hatası:', e); }); }
 
     function extraIsletmeleriBirlesir() {
       return firebase.firestore().collection('extra_isletmeler').get().then(function(snapshot) {
@@ -7926,7 +7937,8 @@ function ggbsRiskTarihleriniYukle() {
           } else {
             var idx = ISLETMELER.findIndex(function(x){ return isletmeTekilAnahtari(x) === anahtar; });
             if (idx >= 0) {
-              ISLETMELER[idx] = Object.assign({}, ISLETMELER[idx], i);
+              var anaRisk = ISLETMELER[idx].riskeDayaliDenetimTarihi;
+              ISLETMELER[idx] = Object.assign({}, ISLETMELER[idx], i, {riskeDayaliDenetimTarihi: anaRisk});
               degisti = true;
             }
           }
@@ -7952,7 +7964,10 @@ function ggbsRiskTarihleriniYukle() {
     }).catch(function(e) { console.warn('işletme master/extra yükleme hatası:', e); return false; });
 
     // p2 (isletmeler master) önce, p1 (ggbs tarihleri) sonra
-    return p2.then(function() { return p1; });
+    return p2.then(function() { return manuelRiskleriYukle(); }).then(function() {
+      denetimlerdenRiskTarihleriniUygula(denetimler || []);
+      isletmelerCacheKaydet(ISLETMELER);
+    });
   } catch(e) { console.warn(e); return Promise.resolve(); }
 }
 
